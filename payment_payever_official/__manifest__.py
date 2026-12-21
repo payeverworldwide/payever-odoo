@@ -1,7 +1,7 @@
 # pylint: disable=missing-module-docstring
 {
     'name': 'payever Checkout',
-    'version': '17.0.1.0.3',
+    'version': '17.0.1.0.4',
     'category': 'Accounting/Payment Providers',
     'license': 'LGPL-3',
     'author': 'payever GmbH',
