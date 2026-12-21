@@ -60,6 +60,11 @@ class PaymentTransactionPayever(models.Model):
             raise ValidationError(_(
                 'payever payment creation failed: %s', result.get('error_description', '')
             ))
+        payment_id = result.get('call', {}).get('id') or result.get('id')
+        if payment_id:
+            # Tie the transaction to this payment now, so that status updates of
+            # any other payever payment carrying the same reference are told apart.
+            self.write({'provider_reference': payment_id, 'payever_payment_id': payment_id})
         return result
 
     def _payever_prepare_payment_payload(self):
@@ -420,11 +425,6 @@ class PaymentTransactionPayever(models.Model):
         if not self._payever_payment_data_matches(payment_data):
             return
 
-        payever_id = payment_data.get('id')
-        if payever_id:
-            self.provider_reference = payever_id
-            self.payever_payment_id = payever_id
-
         payment_status = payment_data.get('status', '')
         odoo_state = const.PAYEVER_TO_ODOO_STATUS.get(payment_status)
 
@@ -434,6 +434,24 @@ class PaymentTransactionPayever(models.Model):
             and self.provider_id.capture_manually
         ):
             odoo_state = 'authorized'
+
+        payever_id = payment_data.get('id')
+        known_id = self.payever_payment_id
+        if payever_id and known_id and payever_id != known_id:
+            if self._payever_ignores_other_payment(payever_id, odoo_state):
+                _logger.warning(
+                    'payever: ignoring status %s of payment %s for transaction %s, '
+                    'which is tied to payment %s',
+                    payment_status, payever_id, self.reference, known_id,
+                )
+                return
+            _logger.info(
+                'payever: transaction %s moves from payment %s to payment %s (status %s)',
+                self.reference, known_id, payever_id, payment_status,
+            )
+        if payever_id:
+            self.provider_reference = payever_id
+            self.payever_payment_id = payever_id
 
         if odoo_state == 'pending':
             self._set_pending()
@@ -452,6 +470,33 @@ class PaymentTransactionPayever(models.Model):
                 'payever: unrecognised status "%s" for transaction %s; state left unchanged',
                 payment_status, self.reference,
             )
+
+    def _payever_ignores_other_payment(self, payment_id, odoo_state):
+        """Return whether a status of a payment other than the tied one is ignored.
+
+        The transaction is tied to the payment created at checkout. Another
+        payment with the same reference is either one this module created for an
+        earlier attempt and abandoned (e.g. when Odoo replayed the checkout
+        request), or one payever created later in its own checkout, when the
+        customer chose the payment method there.
+
+        :param str payment_id: The payever ID of the other payment.
+        :param str odoo_state: The transaction state its status maps to.
+        :return: Whether the status must be left unapplied.
+        :rtype: bool
+        """
+        self.ensure_one()
+        if self.state == 'authorized':
+            # Confirmed by the tied payment: no other payment may cancel the
+            # transaction or move captures and refunds elsewhere.
+            return True
+        if odoo_state in ('authorized', 'done'):
+            return False
+        # An abandoned payment of an earlier attempt must not cancel or move
+        # the transaction; a payment payever created in its checkout may.
+        return self.env['payever.payment.request']._payever_was_created_for(
+            self.provider_id, self.reference, payment_id
+        )
 
     # -------------------------------------------------------------------------
     # REFUND
