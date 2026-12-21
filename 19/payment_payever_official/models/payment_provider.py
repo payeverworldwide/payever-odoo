@@ -20,6 +20,15 @@ from .. import static
 
 _logger = logging.getLogger(__name__)
 
+# Access tokens fetched by this process, keyed by database, provider, client ID
+# and API base URL. Each request reads the provider in its own transaction
+# snapshot, which still holds the old token right after a refresh; this cache
+# keeps a request from fetching a new token for every API call it makes.
+_TOKEN_CACHE = {}
+
+# Fields that decide which API and account a token is valid for.
+TOKEN_SCOPE_FIELDS = frozenset({'state', 'payever_client_id', 'payever_client_secret'})
+
 
 class PaymentProviderPayever(models.Model):
     """Extend payment.provider with payever-specific fields and API logic."""
@@ -81,6 +90,31 @@ class PaymentProviderPayever(models.Model):
         currency_field='payever_currency_id',
         help='Maximum order amount accepted by payever at checkout. 0 = no restriction.',
     )
+
+    # -------------------------------------------------------------------------
+    # CRUD
+    # -------------------------------------------------------------------------
+
+    def write(self, vals):
+        """Override to drop the access token when the credentials or mode change.
+
+        A token belongs to one client and one API (sandbox or live); after such a
+        change it would be rejected until it expires.
+        """
+        result = super().write(vals)
+        if TOKEN_SCOPE_FIELDS.intersection(vals):
+            self._payever_forget_access_token()
+        return result
+
+    def _payever_forget_access_token(self):
+        """Clear the stored and the cached access token of these providers."""
+        dbname = self.env.cr.dbname
+        for key in [key for key in _TOKEN_CACHE if key[0] == dbname and key[1] in self.ids]:
+            _TOKEN_CACHE.pop(key, None)
+        self.sudo().filtered('payever_access_token').write({
+            'payever_access_token': False,
+            'payever_token_expires_at': False,
+        })
 
     # -------------------------------------------------------------------------
     # FEATURE SUPPORT
@@ -374,10 +408,17 @@ class PaymentProviderPayever(models.Model):
         """
         self.ensure_one()
         now = fields.Datetime.now()
+        refresh_before = now + timedelta(minutes=5)
+        cache_key = (
+            self.env.cr.dbname, self.id, self.payever_client_id, self._payever_get_base_url(),
+        )
+        cached = _TOKEN_CACHE.get(cache_key)
+        if cached and cached[1] > refresh_before:
+            return cached[0]
         if (
             self.payever_access_token
             and self.payever_token_expires_at
-            and self.payever_token_expires_at > now + timedelta(minutes=5)
+            and self.payever_token_expires_at > refresh_before
         ):
             return self.payever_access_token
 
@@ -404,6 +445,13 @@ class PaymentProviderPayever(models.Model):
             raise ValidationError(self.env._('payever: Empty access token in OAuth response.'))
 
         expiry = now + timedelta(seconds=int(token_data.get('expires_in', 86400)))
+        _TOKEN_CACHE[cache_key] = (access_token, expiry)
+        # Persist the token in a separate cursor only. It must never be written
+        # in the current transaction as well: that second UPDATE of a row the
+        # separate cursor has just committed fails at commit with "could not
+        # serialize access due to concurrent update", Odoo then replays the
+        # whole request, and a replayed checkout creates a second payever
+        # payment under the same reference.
         try:
             with Registry(self._cr.dbname).cursor() as cr:
                 api.Environment(cr, SUPERUSER_ID, {})['payment.provider'].browse(self.id).write({
@@ -412,8 +460,6 @@ class PaymentProviderPayever(models.Model):
                 })
         except psycopg2.Error as exc:
             _logger.warning('payever: could not persist access token to DB: %s', exc)
-        self.payever_access_token = access_token
-        self.payever_token_expires_at = expiry
         return access_token
 
     # -------------------------------------------------------------------------
@@ -502,8 +548,28 @@ class PaymentProviderPayever(models.Model):
     # -------------------------------------------------------------------------
 
     def _payever_create_payment(self, payload):
-        """POST /api/v3/payment — create a new payment session."""
-        return self._payever_make_request('/api/v3/payment', method='POST', data=payload)
+        """POST /api/v3/payment — create a new payment session.
+
+        Creation is idempotent per reference and payload: when Odoo replays the
+        request after a concurrency error, the payment created by the first
+        attempt is returned again instead of creating a second one.
+        """
+        self.ensure_one()
+        Request = self.env['payever.payment.request']
+        reference = payload.get('reference')
+        fingerprint = Request._payever_fingerprint(payload)
+        result = Request._payever_find_reusable(self, reference, fingerprint)
+        if result:
+            _logger.info(
+                'payever: reusing payment %s already created for %s',
+                (result.get('call') or {}).get('id'), reference,
+            )
+            return result
+        result = self._payever_make_request('/api/v3/payment', method='POST', data=payload)
+        # Only a payment the customer can be sent to is worth handing out again.
+        if result.get('redirect_url') and (result.get('call') or {}).get('status') != 'failed':
+            Request._payever_record(self, reference, fingerprint, result)
+        return result
 
     def _payever_retrieve_payment(self, payment_id):
         """GET /api/payment/{payment_id} — retrieve current payment state."""
